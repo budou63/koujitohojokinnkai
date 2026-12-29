@@ -8,7 +8,18 @@ Attribute VB_Creatable = False
 Attribute VB_PredeclaredId = True
 Attribute VB_Exposed = True
 Private Sub Workbook_Open()
+    On Error Resume Next
+    PaymentSchedule_OnOpen
+    On Error GoTo 0
     Application.OnTime Now + TimeValue("00:00:01"), "ShowHeaderPicker"
+End Sub
+
+Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+    On Error GoTo CleanExit
+    If StrComp(CStr(Sh.Name), "カレンダー", vbBinaryCompare) = 0 Then
+        PaymentSchedule_InvalidateCalendarCache
+    End If
+CleanExit:
 End Sub
 
 ' ===== 保存時に記録された行に最終編集者を書き込む（Undo維持のため） =====

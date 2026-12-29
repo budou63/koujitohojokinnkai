@@ -1,0 +1,1166 @@
+Attribute VB_Name = "mod_PaymentSchedule"
+Option Explicit
+
+Private Const PS_TABLE_NAME As String = "表"
+Private Const PS_CALENDAR_NAME As String = "カレンダー"
+Private Const PS_HEADER_ROW As Long = 3
+Private Const PS_FIRST_DATA_ROW As Long = 4
+Private Const PS_CALENDAR_HEADER_ROW As Long = 1
+Private Const PS_CALENDAR_FIRST_DATA_ROW As Long = 2
+Private Const PS_METHOD_TRANSFER As String = "口座振替"
+Private Const PS_METHOD_BILL As String = "納付書払い"
+Private Const PS_CONSTRUCTION As String = "工事請負費"
+Private Const PS_HOLIDAY_MARKER As String = "祝日確認済:"
+Private Const PS_STATUS_VALID As Long = 0
+Private Const PS_STATUS_INVALID As Long = 1
+Private Const PS_STATUS_UNKNOWN As Long = 2
+Private Const PS_DAY_UNKNOWN As Long = 0
+Private Const PS_DAY_OPEN As Long = 1
+Private Const PS_DAY_CLOSED As Long = 2
+Private Const PS_SPECIAL_NONE As Long = 0
+Private Const PS_SPECIAL_ALLOWED As Long = 1
+Private Const PS_SPECIAL_INVALID As Long = 2
+Private Const PS_SPECIAL_UNKNOWN As Long = 3
+
+Private mLastDiagnostic As String
+Private mTableHeaders As Object
+Private mTableCodeName As String
+Private mCalendarHeaders As Object
+Private mCalendarCodeName As String
+Private mCalendarRows As Object
+Private mHolidayDates As Object
+Private mConfirmedHolidayYears As Object
+Private mCalendarCacheValid As Boolean
+Private mInitialized As Boolean
+Private mInitializeCount As Long
+Private mTableEventCount As Long
+Private mLastTableTarget As String
+Private mCalendarEventCount As Long
+
+Public Sub PaymentSchedule_InvalidateHeaderCache()
+    Set mTableHeaders = Nothing
+    mTableCodeName = vbNullString
+    mLastDiagnostic = vbNullString
+End Sub
+
+Public Sub PaymentSchedule_InvalidateCalendarCache()
+    ResetCalendarCache
+    mCalendarEventCount = mCalendarEventCount + 1
+End Sub
+
+Private Sub ResetCalendarCache()
+    Set mCalendarHeaders = Nothing
+    mCalendarCodeName = vbNullString
+    Set mCalendarRows = Nothing
+    Set mHolidayDates = Nothing
+    Set mConfirmedHolidayYears = Nothing
+    mCalendarCacheValid = False
+End Sub
+
+Public Function PaymentSchedule_GetLastDiagnostic() As String
+    PaymentSchedule_GetLastDiagnostic = mLastDiagnostic
+End Function
+
+Public Sub PaymentSchedule_ShowDiagnostics()
+    If Len(mLastDiagnostic) = 0 Then
+        MsgBox "支払日程管理の診断情報はありません。", vbInformation, "支払日程管理"
+    Else
+        MsgBox mLastDiagnostic, vbExclamation, "支払日程管理の確認"
+    End If
+End Sub
+
+Public Function PaymentSchedule_GetRuntimeStatus() As String
+    If mInitialized Then
+        PaymentSchedule_GetRuntimeStatus = "READY"
+    Else
+        PaymentSchedule_GetRuntimeStatus = "NOT_INITIALIZED"
+    End If
+    If Len(mLastDiagnostic) > 0 Then
+        PaymentSchedule_GetRuntimeStatus = PaymentSchedule_GetRuntimeStatus & "|" & mLastDiagnostic
+    End If
+End Function
+
+Public Function PaymentSchedule_GetInitializeCount() As Long
+    PaymentSchedule_GetInitializeCount = mInitializeCount
+End Function
+
+Public Function PaymentSchedule_GetTableEventCount() As Long
+    PaymentSchedule_GetTableEventCount = mTableEventCount
+End Function
+
+Public Function PaymentSchedule_GetCalendarEventCount() As Long
+    PaymentSchedule_GetCalendarEventCount = mCalendarEventCount
+End Function
+
+Public Function PaymentSchedule_GetLastTableTarget() As String
+    PaymentSchedule_GetLastTableTarget = mLastTableTarget
+End Function
+
+Public Function PaymentSchedule_GetHeaderAddress(ByVal headerName As String) As String
+    Dim ws As Worksheet
+    Dim headers As Object
+    Dim col As Long
+
+    On Error GoTo Failed
+    Set ws = ThisWorkbook.Worksheets(PS_TABLE_NAME)
+    If Not GetTableHeaders(ws, headers) Then Exit Function
+    If headers.Exists(NormalizeHeader(headerName)) Then
+        col = CLng(headers(NormalizeHeader(headerName)))
+        PaymentSchedule_GetHeaderAddress = ws.Cells(PS_HEADER_ROW, col).Address(False, False)
+    End If
+    Exit Function
+Failed:
+    AppendDiagnostic "見出し位置を取得できません: " & Err.Description
+End Function
+
+Public Function PaymentSchedule_GetCalendarCoverageEnd() As Variant
+    Dim ws As Worksheet
+    Dim dateCol As Long, weekdayCol As Long, autoCol As Long
+    Dim manualCol As Long, holidayCol As Long
+    Dim lastRow As Long, rowNo As Long
+    Dim d As Date, latest As Date, found As Boolean
+    Dim uses1904 As Boolean
+
+    On Error GoTo Failed
+    Set ws = ThisWorkbook.Worksheets(PS_CALENDAR_NAME)
+    If Not ResolveCalendarColumns(ws, dateCol, weekdayCol, autoCol, manualCol, holidayCol) Then Exit Function
+    lastRow = LastUsedRowInColumn(ws, dateCol)
+    uses1904 = WorkbookUses1904(ws.Parent)
+    For rowNo = PS_CALENDAR_FIRST_DATA_ROW To lastRow
+        If TryReadDate(ws.Cells(rowNo, dateCol).Value2, uses1904, d) Then
+            If Not found Or d > latest Then latest = d
+            found = True
+        End If
+    Next rowNo
+    If found Then PaymentSchedule_GetCalendarCoverageEnd = latest
+    Exit Function
+Failed:
+    AppendDiagnostic "カレンダー範囲を取得できません: " & Err.Description
+End Function
+
+Public Function PaymentSchedule_AutoDueDate(ByVal receiptValue As Variant, ByVal detailValue As Variant, Optional ByVal carryValue As Variant) As Variant
+    Dim receiptDate As Date
+    Dim uses1904 As Boolean
+    Dim isConstruction As Boolean
+    Dim categoryKnown As Boolean
+    Dim daysToAdd As Long
+
+    On Error GoTo Failed
+    uses1904 = CallerUses1904DateSystem()
+    If Not TryReadDate(receiptValue, uses1904, receiptDate) Then
+        PaymentSchedule_AutoDueDate = vbNullString
+        Exit Function
+    End If
+    categoryKnown = HasKnownCategory(detailValue, carryValue, isConstruction)
+    If Not categoryKnown Then
+        PaymentSchedule_AutoDueDate = vbNullString
+        Exit Function
+    End If
+    If isConstruction Then
+        daysToAdd = 40
+    Else
+        daysToAdd = 30
+    End If
+    PaymentSchedule_AutoDueDate = DateAdd("d", daysToAdd, DateValue(receiptDate))
+    Exit Function
+Failed:
+    PaymentSchedule_AutoDueDate = vbNullString
+End Function
+
+Public Sub PaymentSchedule_OnOpen()
+    Dim eventsBefore As Boolean
+    Dim screenBefore As Boolean
+    Dim wsTable As Worksheet
+    Dim wsCalendar As Worksheet
+    Dim headers As Object
+    Dim paymentCols(1 To 3, 1 To 4) As Long
+    Dim detailCol As Long, carryCol As Long
+    Dim calendarDateCol As Long, calendarWeekdayCol As Long, calendarAutoCol As Long
+    Dim calendarManualCol As Long, calendarHolidayCol As Long
+
+    eventsBefore = Application.EnableEvents
+    screenBefore = Application.ScreenUpdating
+    On Error GoTo Failed
+    mLastDiagnostic = vbNullString
+    mInitialized = False
+    Application.EnableEvents = False
+    Set wsTable = ThisWorkbook.Worksheets(PS_TABLE_NAME)
+    Set wsCalendar = ThisWorkbook.Worksheets(PS_CALENDAR_NAME)
+    If Not ResolvePaymentColumns(wsTable, paymentCols, detailCol, carryCol, headers) Then GoTo CleanUp
+    If Not ResolveCalendarColumns(wsCalendar, calendarDateCol, calendarWeekdayCol, calendarAutoCol, calendarManualCol, calendarHolidayCol) Then GoTo CleanUp
+    EnsureSpecialScheduleHeaders wsCalendar
+    ResetCalendarCache
+    PaymentSchedule_EnsureCalendarCoverage
+    PaymentSchedule_EnsureWarningRules
+    mInitialized = (Len(mLastDiagnostic) = 0)
+    mInitializeCount = mInitializeCount + 1
+CleanUp:
+    Application.EnableEvents = eventsBefore
+    Application.ScreenUpdating = screenBefore
+    Exit Sub
+Failed:
+    AppendDiagnostic "支払日程の初期化に失敗しました (" & CStr(Err.Number) & "): " & Err.Description
+    Resume CleanUp
+End Sub
+
+Public Sub PaymentSchedule_EnsureCalendarCoverage()
+    Dim eventsBefore As Boolean
+    Dim screenBefore As Boolean
+    Dim ws As Worksheet
+    Dim dateCol As Long, weekdayCol As Long, autoCol As Long
+    Dim manualCol As Long, holidayCol As Long
+    Dim lastUsed As Long, lastDateRow As Long, rowNo As Long
+    Dim appendRow As Long, sourceRow As Long
+    Dim latestDate As Date, d As Date, targetDate As Date
+    Dim found As Boolean, uses1904 As Boolean
+    Dim dateRef As String, holidayRef As String
+
+    eventsBefore = Application.EnableEvents
+    screenBefore = Application.ScreenUpdating
+    On Error GoTo Failed
+    Set ws = ThisWorkbook.Worksheets(PS_CALENDAR_NAME)
+    If Not ResolveCalendarColumns(ws, dateCol, weekdayCol, autoCol, manualCol, holidayCol) Then GoTo CleanUp
+    If Not SheetCanBeWrittenByMacro(ws) Then
+        AppendDiagnostic "カレンダーは保護中のため自動延長を保留しました。"
+        GoTo CleanUp
+    End If
+
+    lastUsed = PS_CALENDAR_FIRST_DATA_ROW - 1
+    lastUsed = MaxLong(lastUsed, LastUsedRowInColumn(ws, dateCol))
+    lastUsed = MaxLong(lastUsed, LastUsedRowInColumn(ws, weekdayCol))
+    lastUsed = MaxLong(lastUsed, LastUsedRowInColumn(ws, autoCol))
+    lastUsed = MaxLong(lastUsed, LastUsedRowInColumn(ws, manualCol))
+    uses1904 = WorkbookUses1904(ws.Parent)
+    For rowNo = PS_CALENDAR_FIRST_DATA_ROW To lastUsed
+        If TryReadDate(ws.Cells(rowNo, dateCol).Value2, uses1904, d) Then
+            If Not found Or d > latestDate Then
+                latestDate = d
+                sourceRow = rowNo
+            End If
+            found = True
+        End If
+    Next rowNo
+    If Not found Then
+        AppendDiagnostic "カレンダーA列に延長基準となる日付がありません。"
+        GoTo CleanUp
+    End If
+
+    targetDate = DateSerial(Year(Date) + 1, 12, 31)
+    If latestDate >= targetDate Then GoTo CleanUp
+    appendRow = lastUsed + 1
+    d = DateAdd("d", 1, latestDate)
+    Application.EnableEvents = False
+    Application.ScreenUpdating = False
+    Do While d <= targetDate
+        If appendRow > ws.Rows.Count Then
+            AppendDiagnostic "カレンダーを延長できません。最終行に到達しました。"
+            Exit Do
+        End If
+        ws.Cells(appendRow, dateCol).Value = d
+        ws.Cells(appendRow, dateCol).NumberFormat = ws.Cells(sourceRow, dateCol).NumberFormat
+        dateRef = ws.Cells(appendRow, dateCol).Address(False, False)
+        holidayRef = ws.Columns(holidayCol).Address(True, False)
+        ws.Cells(appendRow, weekdayCol).Formula = "=CHOOSE(WEEKDAY(" & dateRef & ",1),""日"",""月"",""火"",""水"",""木"",""金"",""土"")"
+        ws.Cells(appendRow, autoCol).Formula = "=IF(OR(WEEKDAY(" & dateRef & ",2)>=6,COUNTIF(" & holidayRef & "," & dateRef & ")>0,AND(MONTH(" & dateRef & ")=12,DAY(" & dateRef & ")>=29),AND(MONTH(" & dateRef & ")=1,DAY(" & dateRef & ")<=3)),""休み"","""")"
+        appendRow = appendRow + 1
+        d = DateAdd("d", 1, d)
+    Loop
+    ResetCalendarCache
+CleanUp:
+    Application.EnableEvents = eventsBefore
+    Application.ScreenUpdating = screenBefore
+    Exit Sub
+Failed:
+    AppendDiagnostic "カレンダー自動延長に失敗しました (" & CStr(Err.Number) & "): " & Err.Description
+    Resume CleanUp
+End Sub
+
+Public Sub PaymentSchedule_EnsureWarningRules()
+    Dim ws As Worksheet
+    Dim headers As Object
+    Dim paymentCols(1 To 3, 1 To 4) As Long
+    Dim detailCol As Long, carryCol As Long
+    Dim lastRow As Long, groupNo As Long, col As Long
+    Dim target As Range, firstCell As Range
+    Dim formula As String
+
+    On Error GoTo Failed
+    Set ws = ThisWorkbook.Worksheets(PS_TABLE_NAME)
+    If Not ResolvePaymentColumns(ws, paymentCols, detailCol, carryCol, headers) Then Exit Sub
+    If Not SheetCanBeWrittenByMacro(ws) Then
+        AppendDiagnostic "表シートは保護中のため支払日警告ルールの追加を保留しました。"
+        Exit Sub
+    End If
+    lastRow = LastTableDataRow(ws, headers)
+    If lastRow < PS_FIRST_DATA_ROW Then Exit Sub
+    For groupNo = 1 To 3
+        col = paymentCols(groupNo, 4)
+        Set target = ws.Range(ws.Cells(PS_FIRST_DATA_ROW, col), ws.Cells(lastRow, col))
+        Set firstCell = ws.Cells(PS_FIRST_DATA_ROW, col)
+        formula = "=PaymentSchedule_StatusForPaymentCell(" & firstCell.Address(False, True) & ")=" & CStr(PS_STATUS_INVALID)
+        AddStatusRule target, formula, RGB(255, 0, 0)
+        formula = "=PaymentSchedule_StatusForPaymentCell(" & firstCell.Address(False, True) & ")=" & CStr(PS_STATUS_UNKNOWN)
+        AddStatusRule target, formula, RGB(255, 235, 156)
+    Next groupNo
+    Exit Sub
+Failed:
+    AppendDiagnostic "支払日警告ルールを追加できません (" & CStr(Err.Number) & "): " & Err.Description
+End Sub
+
+Public Sub PaymentSchedule_HandleTableChange(ByVal wsTable As Worksheet, ByVal Target As Range)
+    Dim eventsBefore As Boolean
+    Dim headers As Object
+    Dim paymentCols(1 To 3, 1 To 4) As Long
+    Dim detailCol As Long, carryCol As Long, lastCol As Long
+    Dim dataRange As Range, changedRange As Range, cell As Range
+    Dim rowMasks As Object
+    Dim groupNo As Long, mask As Long, bitValue As Long
+    Dim key As Variant, rowNo As Long
+
+    If wsTable Is Nothing Then Exit Sub
+    If Target Is Nothing Then Exit Sub
+    If StrComp(wsTable.Name, PS_TABLE_NAME, vbBinaryCompare) <> 0 Then Exit Sub
+    eventsBefore = Application.EnableEvents
+    On Error GoTo Failed
+    Set headers = Nothing
+    If Not ResolvePaymentColumns(wsTable, paymentCols, detailCol, carryCol, headers) Then GoTo CleanUp
+    lastCol = wsTable.Cells(PS_HEADER_ROW, wsTable.Columns.Count).End(xlToLeft).Column
+    Set dataRange = wsTable.Range(wsTable.Cells(PS_FIRST_DATA_ROW, 1), wsTable.Cells(wsTable.Rows.Count, lastCol))
+    Set changedRange = Application.Intersect(Target, dataRange)
+    If changedRange Is Nothing Then GoTo CleanUp
+    Set rowMasks = CreateObject("Scripting.Dictionary")
+    rowMasks.CompareMode = vbBinaryCompare
+    For Each cell In changedRange.Cells
+        mask = 0
+        For groupNo = 1 To 3
+            bitValue = CLng(2 ^ (groupNo - 1))
+            If cell.Column = paymentCols(groupNo, 1) Or cell.Column = paymentCols(groupNo, 2) Or cell.Column = detailCol Or cell.Column = carryCol Then
+                mask = mask Or bitValue
+            End If
+        Next groupNo
+        If mask <> 0 Then AddRowMask rowMasks, cell.Row, mask
+    Next cell
+    mTableEventCount = mTableEventCount + 1
+    mLastTableTarget = Target.Address(False, False)
+    If rowMasks.Count = 0 Then GoTo CleanUp
+    If Not SheetCanBeWrittenByMacro(wsTable) Then
+        AppendDiagnostic "表シートは保護中のため支払期限の自動更新を保留しました。"
+        GoTo CleanUp
+    End If
+    Application.EnableEvents = False
+    For Each key In rowMasks.Keys
+        rowNo = CLng(key)
+        mask = CLng(rowMasks(key))
+        For groupNo = 1 To 3
+            bitValue = CLng(2 ^ (groupNo - 1))
+            If (mask And bitValue) <> 0 Then
+                UpdateAutomaticDueDate wsTable, rowNo, paymentCols(groupNo, 1), paymentCols(groupNo, 2), detailCol, carryCol
+            End If
+        Next groupNo
+    Next key
+CleanUp:
+    Application.EnableEvents = eventsBefore
+    Exit Sub
+Failed:
+    AppendDiagnostic "表シート変更処理に失敗しました (" & CStr(Err.Number) & "): " & Err.Description
+    Resume CleanUp
+End Sub
+
+Public Function PaymentSchedule_StatusForPaymentCell(ByVal paymentCell As Range) As Long
+    Dim ws As Worksheet, wsCalendar As Worksheet
+    Dim headers As Object
+    Dim paymentCols(1 To 3, 1 To 4) As Long
+    Dim detailCol As Long, carryCol As Long
+    Dim groupNo As Long, rowNo As Long, methodText As String
+    Dim invoiceDate As Date, dueDate As Date, paymentDate As Date
+    Dim specialSendDate As Date, specialResult As Long
+    Dim dayState As Long, expectedDate As Date, expectedKnown As Boolean
+    Dim cutoffDate As Date, cutoffKnown As Boolean
+    Dim uses1904 As Boolean
+    Dim hasInvoice As Boolean, hasDue As Boolean
+
+    On Error GoTo Failed
+    Application.Volatile True
+    PaymentSchedule_StatusForPaymentCell = PS_STATUS_UNKNOWN
+    If paymentCell Is Nothing Then Exit Function
+    If paymentCell.Cells.CountLarge <> 1 Then Exit Function
+    Set ws = paymentCell.Worksheet
+    If StrComp(ws.Name, PS_TABLE_NAME, vbBinaryCompare) <> 0 Then
+        PaymentSchedule_StatusForPaymentCell = PS_STATUS_VALID
+        Exit Function
+    End If
+    rowNo = paymentCell.Row
+    If rowNo < PS_FIRST_DATA_ROW Then
+        PaymentSchedule_StatusForPaymentCell = PS_STATUS_VALID
+        Exit Function
+    End If
+    If Not ResolvePaymentColumns(ws, paymentCols, detailCol, carryCol, headers) Then Exit Function
+    groupNo = PaymentGroupForColumn(paymentCols, paymentCell.Column)
+    If groupNo = 0 Then
+        PaymentSchedule_StatusForPaymentCell = PS_STATUS_VALID
+        Exit Function
+    End If
+    If IsBlankValue(paymentCell.Value2) Then
+        PaymentSchedule_StatusForPaymentCell = PS_STATUS_VALID
+        Exit Function
+    End If
+    uses1904 = WorkbookUses1904(ws.Parent)
+    If Not TryReadDate(paymentCell.Value2, uses1904, paymentDate) Then
+        PaymentSchedule_StatusForPaymentCell = PS_STATUS_INVALID
+        Exit Function
+    End If
+    If Not TryReadDate(ws.Cells(rowNo, paymentCols(groupNo, 1)).Value2, uses1904, invoiceDate) Then Exit Function
+    hasInvoice = True
+    If Not TryReadDate(ws.Cells(rowNo, paymentCols(groupNo, 2)).Value2, uses1904, dueDate) Then Exit Function
+    hasDue = True
+    If Not hasInvoice Or Not hasDue Then Exit Function
+    If paymentDate < invoiceDate Or paymentDate > dueDate Or dueDate < invoiceDate Then
+        PaymentSchedule_StatusForPaymentCell = PS_STATUS_INVALID
+        Exit Function
+    End If
+
+    methodText = NormalizeSimpleText(SafeText(ws.Cells(rowNo, paymentCols(groupNo, 3)).Value2))
+    If StrComp(methodText, PS_METHOD_TRANSFER, vbBinaryCompare) <> 0 And StrComp(methodText, PS_METHOD_BILL, vbBinaryCompare) <> 0 Then Exit Function
+    Set wsCalendar = ThisWorkbook.Worksheets(PS_CALENDAR_NAME)
+    specialResult = EvaluateSpecialSchedule(wsCalendar, paymentDate, invoiceDate, methodText, specialSendDate)
+    If specialResult = PS_SPECIAL_INVALID Then
+        PaymentSchedule_StatusForPaymentCell = PS_STATUS_INVALID
+        Exit Function
+    ElseIf specialResult = PS_SPECIAL_UNKNOWN Then
+        Exit Function
+    End If
+
+    dayState = CalendarDayState(wsCalendar, paymentDate)
+    If dayState = PS_DAY_CLOSED Then
+        PaymentSchedule_StatusForPaymentCell = PS_STATUS_INVALID
+        Exit Function
+    ElseIf dayState = PS_DAY_UNKNOWN Then
+        Exit Function
+    End If
+
+    If specialResult = PS_SPECIAL_ALLOWED Then
+        If invoiceDate > specialSendDate Then
+            PaymentSchedule_StatusForPaymentCell = PS_STATUS_INVALID
+        Else
+            PaymentSchedule_StatusForPaymentCell = PS_STATUS_VALID
+        End If
+        Exit Function
+    End If
+
+    If StrComp(methodText, PS_METHOD_TRANSFER, vbBinaryCompare) = 0 Then
+        expectedKnown = TryExpectedTransferDate(wsCalendar, paymentDate, expectedDate)
+        If Not expectedKnown Then Exit Function
+        If paymentDate <> expectedDate Then
+            PaymentSchedule_StatusForPaymentCell = PS_STATUS_INVALID
+            Exit Function
+        End If
+    End If
+    cutoffKnown = TryBusinessDaysBefore(wsCalendar, paymentDate, 8, cutoffDate)
+    If Not cutoffKnown Then Exit Function
+    If invoiceDate > cutoffDate Then
+        PaymentSchedule_StatusForPaymentCell = PS_STATUS_INVALID
+        Exit Function
+    End If
+    PaymentSchedule_StatusForPaymentCell = PS_STATUS_VALID
+    Exit Function
+Failed:
+    AppendDiagnostic "支払日判定に失敗しました (" & CStr(Err.Number) & "): " & Err.Description
+    PaymentSchedule_StatusForPaymentCell = PS_STATUS_UNKNOWN
+End Function
+
+Private Function ResolvePaymentColumns(ByVal ws As Worksheet, ByRef paymentCols() As Long, ByRef detailCol As Long, ByRef carryCol As Long, ByRef headers As Object) As Boolean
+    Dim names(1 To 3, 1 To 4) As String
+    Dim groupNo As Long, fieldNo As Long
+    Dim requiredName As String
+
+    Set headers = Nothing
+    If Not GetTableHeaders(ws, headers) Then Exit Function
+    names(1, 1) = "請求書受付日": names(1, 2) = "支払期限": names(1, 3) = "支払方法": names(1, 4) = "日"
+    names(2, 1) = "請求書受付日2": names(2, 2) = "支払期限2": names(2, 3) = "支払方法2": names(2, 4) = "日2"
+    names(3, 1) = "請求書受付日3": names(3, 2) = "支払期限3": names(3, 3) = "支払方法3": names(3, 4) = "日3"
+    For groupNo = 1 To 3
+        For fieldNo = 1 To 4
+            requiredName = names(groupNo, fieldNo)
+            If Not headers.Exists(requiredName) Then
+                AppendDiagnostic "表シート3行目に必須見出しがありません: " & requiredName
+                Exit Function
+            End If
+            paymentCols(groupNo, fieldNo) = CLng(headers(requiredName))
+        Next fieldNo
+    Next groupNo
+    If Not headers.Exists("細々節") Then
+        AppendDiagnostic "表シート3行目に必須見出しがありません: 細々節"
+        Exit Function
+    End If
+    If Not headers.Exists("細々節〔繰越明許分〕") Then
+        AppendDiagnostic "表シート3行目に必須見出しがありません: 細々節〔繰越明許分〕"
+        Exit Function
+    End If
+    detailCol = CLng(headers("細々節"))
+    carryCol = CLng(headers("細々節〔繰越明許分〕"))
+    ResolvePaymentColumns = True
+End Function
+
+Private Function GetTableHeaders(ByVal ws As Worksheet, ByRef headers As Object) As Boolean
+    If Not mTableHeaders Is Nothing Then
+        If StrComp(mTableCodeName, ws.CodeName, vbBinaryCompare) = 0 Then
+            Set headers = mTableHeaders
+            GetTableHeaders = True
+            Exit Function
+        End If
+    End If
+    If Not BuildHeaderDictionary(ws, PS_HEADER_ROW, headers) Then Exit Function
+    Set mTableHeaders = headers
+    mTableCodeName = ws.CodeName
+    GetTableHeaders = True
+End Function
+
+Private Function ResolveCalendarColumns(ByVal ws As Worksheet, ByRef dateCol As Long, ByRef weekdayCol As Long, ByRef autoCol As Long, ByRef manualCol As Long, ByRef holidayCol As Long) As Boolean
+    Dim headers As Object
+    If Not GetCalendarHeaders(ws, headers) Then Exit Function
+    If Not headers.Exists("日付") Then GoTo MissingHeader
+    If Not headers.Exists("曜日") Then GoTo MissingHeader
+    If Not headers.Exists("休み判定（自動）") Then GoTo MissingHeader
+    If Not headers.Exists("休み判定（手動）") Then GoTo MissingHeader
+    If Not headers.Exists("祝日リスト") Then GoTo MissingHeader
+    dateCol = CLng(headers("日付"))
+    weekdayCol = CLng(headers("曜日"))
+    autoCol = CLng(headers("休み判定（自動）"))
+    manualCol = CLng(headers("休み判定（手動）"))
+    holidayCol = CLng(headers("祝日リスト"))
+    ResolveCalendarColumns = True
+    Exit Function
+MissingHeader:
+    AppendDiagnostic "カレンダー1行目に必須見出しがありません。列名を確認してください。"
+End Function
+
+Private Function GetCalendarHeaders(ByVal ws As Worksheet, ByRef headers As Object) As Boolean
+    If Not mCalendarHeaders Is Nothing Then
+        If StrComp(mCalendarCodeName, ws.CodeName, vbBinaryCompare) = 0 Then
+            Set headers = mCalendarHeaders
+            GetCalendarHeaders = True
+            Exit Function
+        End If
+    End If
+    If Not BuildHeaderDictionary(ws, PS_CALENDAR_HEADER_ROW, headers) Then Exit Function
+    Set mCalendarHeaders = headers
+    mCalendarCodeName = ws.CodeName
+    GetCalendarHeaders = True
+End Function
+
+Private Function BuildHeaderDictionary(ByVal ws As Worksheet, ByVal headerRow As Long, ByRef headers As Object) As Boolean
+    Dim lastCol As Long, col As Long
+    Dim key As String, priorCol As Long
+    Dim duplicates As String
+
+    On Error GoTo Failed
+    Set headers = CreateObject("Scripting.Dictionary")
+    headers.CompareMode = vbBinaryCompare
+    lastCol = ws.Cells(headerRow, ws.Columns.Count).End(xlToLeft).Column
+    For col = 1 To lastCol
+        key = NormalizeHeader(SafeText(ws.Cells(headerRow, col).Value2))
+        If Len(key) > 0 Then
+            If headers.Exists(key) Then
+                priorCol = CLng(headers(key))
+                duplicates = duplicates & vbCrLf & key & ": " & ws.Cells(headerRow, priorCol).Address(False, False) & " / " & ws.Cells(headerRow, col).Address(False, False)
+            Else
+                headers.Add key, col
+            End If
+        End If
+    Next col
+    If Len(duplicates) > 0 Then
+        AppendDiagnostic "見出し行 " & CStr(headerRow) & " に同一見出しが重複しています:" & duplicates
+        Exit Function
+    End If
+    BuildHeaderDictionary = True
+    Exit Function
+Failed:
+    AppendDiagnostic "見出しを読み取れません (" & CStr(Err.Number) & "): " & Err.Description
+End Function
+
+Private Function NormalizeHeader(ByVal raw As String) As String
+    Dim s As String
+    s = Replace(raw, vbCr, vbNullString)
+    s = Replace(s, vbLf, vbNullString)
+    s = Replace(s, ChrW(&H3000), " ")
+    NormalizeHeader = Trim$(s)
+End Function
+
+Private Function NormalizeSimpleText(ByVal raw As String) As String
+    Dim s As String
+    s = Replace(raw, vbCr, vbNullString)
+    s = Replace(s, vbLf, vbNullString)
+    s = Replace(s, ChrW(&H3000), " ")
+    NormalizeSimpleText = Trim$(s)
+End Function
+
+Private Sub EnsureSpecialScheduleHeaders(ByVal ws As Worksheet)
+    Dim required As Variant
+    Dim headerMap As Object
+    Dim rowNo As Long, col As Long, lastRow As Long
+    Dim allBlank As Boolean
+
+    On Error GoTo Failed
+    required = Array("年度", "支払方法", "区分", "会計課送付期限", "支払日")
+    If Not BuildHeaderDictionary(ws, PS_CALENDAR_HEADER_ROW, headerMap) Then Exit Sub
+    If headerMap.Exists("年度") And headerMap.Exists("支払方法") And headerMap.Exists("区分") And headerMap.Exists("会計課送付期限") And headerMap.Exists("支払日") Then Exit Sub
+    allBlank = True
+    For col = 7 To 11
+        lastRow = LastUsedRowInColumn(ws, col)
+        If lastRow > 1 Then allBlank = False
+        If Len(SafeText(ws.Cells(1, col).Value2)) > 0 Then allBlank = False
+    Next col
+    If Not allBlank Then
+        AppendDiagnostic "年末年始支払日程のG:K領域に見出しが不足しています。既存値を変更せず保留しました。"
+        Exit Sub
+    End If
+    If Not SheetCanBeWrittenByMacro(ws) Then
+        AppendDiagnostic "年末年始支払日程の見出しを追加できません。カレンダーが保護中です。"
+        Exit Sub
+    End If
+    For col = 1 To 5
+        ws.Cells(1, col + 6).Value2 = required(col - 1)
+    Next col
+    Set mCalendarHeaders = Nothing
+    mCalendarCodeName = vbNullString
+    Exit Sub
+Failed:
+    AppendDiagnostic "年末年始支払日程の見出しを確認できません (" & CStr(Err.Number) & "): " & Err.Description
+End Sub
+
+Private Sub UpdateAutomaticDueDate(ByVal ws As Worksheet, ByVal rowNo As Long, ByVal receiptCol As Long, ByVal dueCol As Long, ByVal detailCol As Long, ByVal carryCol As Long)
+    Dim dueCell As Range
+    Dim receiptAddress As String, detailAddress As String, carryAddress As String
+    Dim existingFormula As String
+
+    Set dueCell = ws.Cells(rowNo, dueCol)
+    If dueCell.HasFormula Then
+        existingFormula = CStr(dueCell.Formula)
+        If InStr(1, existingFormula, "PaymentSchedule_AutoDueDate", vbBinaryCompare) = 0 Then Exit Sub
+    ElseIf Not IsBlankValue(dueCell.Value2) Then
+        Exit Sub
+    End If
+    receiptAddress = ws.Cells(rowNo, receiptCol).Address(False, True)
+    detailAddress = ws.Cells(rowNo, detailCol).Address(False, True)
+    carryAddress = ws.Cells(rowNo, carryCol).Address(False, True)
+    dueCell.Formula = "=PaymentSchedule_AutoDueDate(" & receiptAddress & "," & detailAddress & "," & carryAddress & ")"
+End Sub
+
+Private Sub AddRowMask(ByVal rowMasks As Object, ByVal rowNo As Long, ByVal newMask As Long)
+    Dim key As String
+    key = CStr(rowNo)
+    If rowMasks.Exists(key) Then
+        rowMasks(key) = CLng(rowMasks(key)) Or newMask
+    Else
+        rowMasks.Add key, newMask
+    End If
+End Sub
+
+Private Function PaymentGroupForColumn(ByRef paymentCols() As Long, ByVal col As Long) As Long
+    Dim groupNo As Long
+    For groupNo = 1 To 3
+        If paymentCols(groupNo, 4) = col Then
+            PaymentGroupForColumn = groupNo
+            Exit Function
+        End If
+    Next groupNo
+End Function
+
+Private Function LastTableDataRow(ByVal ws As Worksheet, ByVal headers As Object) As Long
+    Dim key As Variant, col As Long, rowNo As Long, maximum As Long
+    maximum = PS_FIRST_DATA_ROW - 1
+    For Each key In headers.Keys
+        col = CLng(headers(key))
+        rowNo = LastUsedRowInColumn(ws, col)
+        If rowNo > maximum Then maximum = rowNo
+    Next key
+    LastTableDataRow = maximum
+End Function
+
+Private Function LastUsedRowInColumn(ByVal ws As Worksheet, ByVal col As Long) As Long
+    If col < 1 Or col > ws.Columns.Count Then
+        LastUsedRowInColumn = 1
+    Else
+        LastUsedRowInColumn = ws.Cells(ws.Rows.Count, col).End(xlUp).Row
+    End If
+End Function
+
+Private Function MaxLong(ByVal leftValue As Long, ByVal rightValue As Long) As Long
+    If leftValue > rightValue Then
+        MaxLong = leftValue
+    Else
+        MaxLong = rightValue
+    End If
+End Function
+
+Private Sub AddStatusRule(ByVal target As Range, ByVal formula As String, ByVal colorValue As Long)
+    Dim fc As FormatCondition
+    Dim existing As FormatCondition
+
+    On Error GoTo Failed
+    For Each existing In target.FormatConditions
+        If existing.Type = xlExpression Then
+            If StrComp(CStr(existing.Formula1), formula, vbBinaryCompare) = 0 Then Exit Sub
+        End If
+    Next existing
+    Set fc = target.FormatConditions.Add(Type:=xlExpression, Formula1:=formula)
+    fc.Interior.Color = colorValue
+    fc.StopIfTrue = False
+    Exit Sub
+Failed:
+    AppendDiagnostic "支払日警告の条件付き書式を追加できません (" & CStr(Err.Number) & "): " & Err.Description
+End Sub
+
+Private Function SheetCanBeWrittenByMacro(ByVal ws As Worksheet) As Boolean
+    On Error GoTo Failed
+    If ws.Parent.ReadOnly Then Exit Function
+    If Not ws.ProtectContents Then
+        SheetCanBeWrittenByMacro = True
+    ElseIf ws.ProtectionMode Then
+        SheetCanBeWrittenByMacro = True
+    End If
+    Exit Function
+Failed:
+    SheetCanBeWrittenByMacro = False
+End Function
+
+Private Function HasKnownCategory(ByVal detailValue As Variant, ByVal carryValue As Variant, ByRef isConstruction As Boolean) As Boolean
+    Dim detailText As String, carryText As String
+    detailText = NormalizeSimpleText(SafeText(detailValue))
+    carryText = NormalizeSimpleText(SafeText(carryValue))
+    If IsPlaceholderCategory(detailText) And IsPlaceholderCategory(carryText) Then Exit Function
+    HasKnownCategory = True
+    isConstruction = IsConstructionCategory(detailText) Or IsConstructionCategory(carryText)
+End Function
+
+Private Function IsConstructionCategory(ByVal value As String) As Boolean
+    Dim s As String
+    s = NormalizeSimpleText(value)
+    s = Replace(s, "〔繰越明許分〕", vbNullString)
+    s = Replace(s, "（繰越明許分）", vbNullString)
+    IsConstructionCategory = (StrComp(Trim$(s), PS_CONSTRUCTION, vbBinaryCompare) = 0)
+End Function
+
+Private Function IsPlaceholderCategory(ByVal value As String) As Boolean
+    Dim s As String
+    s = NormalizeSimpleText(value)
+    IsPlaceholderCategory = (Len(s) = 0 Or s = "-" Or s = "－" Or s = "未選択")
+End Function
+
+Private Function EvaluateSpecialSchedule(ByVal ws As Worksheet, ByVal paymentDate As Date, ByVal invoiceDate As Date, ByVal methodText As String, ByRef sendDate As Date) As Long
+    Dim fiscalYear As Long
+    Dim windowStart As Date, windowEnd As Date
+    Dim endSend As Date, endPay As Date, startSend As Date, startPay As Date
+    Dim foundEnd As Boolean, foundStart As Boolean
+
+    EvaluateSpecialSchedule = PS_SPECIAL_NONE
+    fiscalYear = Year(paymentDate)
+    If Month(paymentDate) <= 3 Then fiscalYear = fiscalYear - 1
+    windowStart = DateSerial(fiscalYear, 12, 15)
+    windowEnd = DateSerial(fiscalYear + 1, 1, 17)
+    If paymentDate < windowStart Or paymentDate > windowEnd Then Exit Function
+    If Not FindSpecialSchedule(ws, fiscalYear, methodText, "年末最終", endSend, endPay, foundEnd) Then
+        EvaluateSpecialSchedule = PS_SPECIAL_UNKNOWN
+        Exit Function
+    End If
+    If Not FindSpecialSchedule(ws, fiscalYear, methodText, "年始初回", startSend, startPay, foundStart) Then
+        EvaluateSpecialSchedule = PS_SPECIAL_UNKNOWN
+        Exit Function
+    End If
+    If Not foundEnd Or Not foundStart Then
+        EvaluateSpecialSchedule = PS_SPECIAL_UNKNOWN
+        Exit Function
+    End If
+    If startPay <= endPay Then
+        AppendDiagnostic "年末年始の特別支払日程が前後逆または同日です。年度 " & CStr(fiscalYear)
+        EvaluateSpecialSchedule = PS_SPECIAL_UNKNOWN
+        Exit Function
+    End If
+    If paymentDate = endPay Then
+        sendDate = endSend
+        If invoiceDate <= endSend Then
+            EvaluateSpecialSchedule = PS_SPECIAL_ALLOWED
+        Else
+            EvaluateSpecialSchedule = PS_SPECIAL_INVALID
+        End If
+        Exit Function
+    End If
+    If paymentDate = startPay Then
+        sendDate = startSend
+        If invoiceDate <= startSend Then
+            EvaluateSpecialSchedule = PS_SPECIAL_ALLOWED
+        Else
+            EvaluateSpecialSchedule = PS_SPECIAL_INVALID
+        End If
+        Exit Function
+    End If
+    If paymentDate > endPay And paymentDate < startPay Then EvaluateSpecialSchedule = PS_SPECIAL_INVALID
+End Function
+
+Private Function FindSpecialSchedule(ByVal ws As Worksheet, ByVal fiscalYear As Long, ByVal methodText As String, ByVal scheduleKind As String, ByRef sendDate As Date, ByRef paymentDate As Date, ByRef found As Boolean) As Boolean
+    Dim headers As Object
+    Dim yearCol As Long, methodCol As Long, kindCol As Long, sendCol As Long, payCol As Long
+    Dim lastRow As Long, rowNo As Long, rowYear As Long
+    Dim rowMethod As String, rowKind As String
+    Dim uses1904 As Boolean, rowSend As Date, rowPay As Date
+    Dim matchCount As Long
+
+    found = False
+    If Not GetCalendarHeaders(ws, headers) Then Exit Function
+    If Not headers.Exists("年度") Or Not headers.Exists("支払方法") Or Not headers.Exists("区分") Or Not headers.Exists("会計課送付期限") Or Not headers.Exists("支払日") Then Exit Function
+    yearCol = CLng(headers("年度")): methodCol = CLng(headers("支払方法")): kindCol = CLng(headers("区分"))
+    sendCol = CLng(headers("会計課送付期限")): payCol = CLng(headers("支払日"))
+    lastRow = LastUsedRowInColumn(ws, yearCol)
+    uses1904 = WorkbookUses1904(ws.Parent)
+    For rowNo = PS_CALENDAR_FIRST_DATA_ROW To lastRow
+        If TryParseFiscalYear(SafeText(ws.Cells(rowNo, yearCol).Value2), rowYear) Then
+            If rowYear = fiscalYear Then
+                rowMethod = NormalizeSimpleText(SafeText(ws.Cells(rowNo, methodCol).Value2))
+                rowKind = NormalizeScheduleKind(SafeText(ws.Cells(rowNo, kindCol).Value2))
+                If StrComp(rowMethod, methodText, vbBinaryCompare) = 0 And StrComp(rowKind, scheduleKind, vbBinaryCompare) = 0 Then
+                    If TryReadDate(ws.Cells(rowNo, sendCol).Value2, uses1904, rowSend) And TryReadDate(ws.Cells(rowNo, payCol).Value2, uses1904, rowPay) Then
+                        matchCount = matchCount + 1
+                        sendDate = rowSend
+                        paymentDate = rowPay
+                    End If
+                End If
+            End If
+        End If
+    Next rowNo
+    If matchCount > 1 Then
+        AppendDiagnostic "年末年始の日程行が重複しています: " & CStr(fiscalYear) & " / " & methodText & " / " & scheduleKind
+        Exit Function
+    End If
+    found = (matchCount = 1)
+    FindSpecialSchedule = True
+End Function
+
+Private Function NormalizeScheduleKind(ByVal raw As String) As String
+    Dim s As String
+    s = NormalizeSimpleText(raw)
+    If InStr(1, s, "年末", vbBinaryCompare) > 0 And InStr(1, s, "最終", vbBinaryCompare) > 0 Then
+        NormalizeScheduleKind = "年末最終"
+    ElseIf InStr(1, s, "年始", vbBinaryCompare) > 0 And InStr(1, s, "初回", vbBinaryCompare) > 0 Then
+        NormalizeScheduleKind = "年始初回"
+    Else
+        NormalizeScheduleKind = s
+    End If
+End Function
+
+Private Function TryExpectedTransferDate(ByVal ws As Worksheet, ByVal candidate As Date, ByRef expectedDate As Date) As Boolean
+    Dim weekdayNo As Long, delta As Long, anchor As Date, d As Date
+    Dim state As Long, i As Long
+    weekdayNo = Weekday(candidate, vbMonday)
+    delta = (4 - weekdayNo + 7) Mod 7
+    anchor = DateAdd("d", delta, candidate)
+    For i = 0 To 14
+        d = DateAdd("d", -i, anchor)
+        state = CalendarDayState(ws, d)
+        If state = PS_DAY_UNKNOWN Then Exit Function
+        If state = PS_DAY_OPEN Then
+            expectedDate = d
+            TryExpectedTransferDate = True
+            Exit Function
+        End If
+    Next i
+End Function
+
+Private Function TryBusinessDaysBefore(ByVal ws As Worksheet, ByVal paymentDate As Date, ByVal count As Long, ByRef resultDate As Date) As Boolean
+    Dim d As Date, state As Long, found As Long, safety As Long
+    d = DateAdd("d", -1, paymentDate)
+    Do While found < count And safety < 3700
+        state = CalendarDayState(ws, d)
+        If state = PS_DAY_UNKNOWN Then Exit Function
+        If state = PS_DAY_OPEN Then
+            found = found + 1
+            resultDate = d
+        End If
+        d = DateAdd("d", -1, d)
+        safety = safety + 1
+    Loop
+    TryBusinessDaysBefore = (found = count)
+End Function
+
+Private Function CalendarDayState(ByVal ws As Worksheet, ByVal targetDate As Date) As Long
+    Dim dateCol As Long, weekdayCol As Long, autoCol As Long
+    Dim manualCol As Long, holidayCol As Long
+    Dim key As String, rowNo As Long, manualText As String, autoText As String
+    Dim uses1904 As Boolean
+
+    CalendarDayState = PS_DAY_UNKNOWN
+    If Weekday(targetDate, vbMonday) >= 6 Then
+        CalendarDayState = PS_DAY_CLOSED
+        Exit Function
+    End If
+    If (Month(targetDate) = 12 And Day(targetDate) >= 29) Or (Month(targetDate) = 1 And Day(targetDate) <= 3) Then
+        CalendarDayState = PS_DAY_CLOSED
+        Exit Function
+    End If
+    If Not LoadCalendarCache(ws) Then Exit Function
+    key = DateKey(targetDate)
+    If mHolidayDates.Exists(key) Then
+        CalendarDayState = PS_DAY_CLOSED
+        Exit Function
+    End If
+    If Not mCalendarRows.Exists(key) Then Exit Function
+    rowNo = CLng(mCalendarRows(key))
+    If rowNo = 0 Then Exit Function
+    If Not ResolveCalendarColumns(ws, dateCol, weekdayCol, autoCol, manualCol, holidayCol) Then Exit Function
+    manualText = NormalizeSimpleText(SafeText(ws.Cells(rowNo, manualCol).Value2))
+    If IsClosedLabel(manualText) Then
+        CalendarDayState = PS_DAY_CLOSED
+        Exit Function
+    End If
+    If IsOpenLabel(manualText) Then
+        If mConfirmedHolidayYears.Exists(CStr(Year(targetDate))) Then CalendarDayState = PS_DAY_OPEN
+        Exit Function
+    End If
+    If Len(manualText) > 0 Then Exit Function
+    autoText = NormalizeSimpleText(SafeText(ws.Cells(rowNo, autoCol).Value2))
+    If IsClosedLabel(autoText) Then
+        CalendarDayState = PS_DAY_CLOSED
+        Exit Function
+    End If
+    If Not mConfirmedHolidayYears.Exists(CStr(Year(targetDate))) Then Exit Function
+    If IsOpenLabel(autoText) Or Len(autoText) = 0 Then CalendarDayState = PS_DAY_OPEN
+End Function
+
+Private Function LoadCalendarCache(ByVal ws As Worksheet) As Boolean
+    Dim dateCol As Long, weekdayCol As Long, autoCol As Long
+    Dim manualCol As Long, holidayCol As Long
+    Dim rowNo As Long, lastDateRow As Long, lastHolidayRow As Long
+    Dim d As Date, key As String, markerText As String, yearText As String
+    Dim uses1904 As Boolean, parsedYear As Long
+
+    If mCalendarCacheValid Then
+        If Not mCalendarRows Is Nothing And Not mHolidayDates Is Nothing And Not mConfirmedHolidayYears Is Nothing Then
+            LoadCalendarCache = True
+            Exit Function
+        End If
+    End If
+    If Not ResolveCalendarColumns(ws, dateCol, weekdayCol, autoCol, manualCol, holidayCol) Then Exit Function
+    Set mCalendarRows = CreateObject("Scripting.Dictionary")
+    mCalendarRows.CompareMode = vbBinaryCompare
+    Set mHolidayDates = CreateObject("Scripting.Dictionary")
+    mHolidayDates.CompareMode = vbBinaryCompare
+    Set mConfirmedHolidayYears = CreateObject("Scripting.Dictionary")
+    mConfirmedHolidayYears.CompareMode = vbBinaryCompare
+    uses1904 = WorkbookUses1904(ws.Parent)
+    lastDateRow = LastUsedRowInColumn(ws, dateCol)
+    For rowNo = PS_CALENDAR_FIRST_DATA_ROW To lastDateRow
+        If TryReadDate(ws.Cells(rowNo, dateCol).Value2, uses1904, d) Then
+            key = DateKey(d)
+            If mCalendarRows.Exists(key) Then
+                mCalendarRows(key) = 0
+                AppendDiagnostic "カレンダーA列で日付が重複しています: " & Format$(d, "yyyy-mm-dd")
+            Else
+                mCalendarRows.Add key, rowNo
+            End If
+        End If
+    Next rowNo
+    lastHolidayRow = LastUsedRowInColumn(ws, holidayCol)
+    For rowNo = PS_CALENDAR_FIRST_DATA_ROW To lastHolidayRow
+        markerText = NormalizeSimpleText(SafeText(ws.Cells(rowNo, holidayCol).Value2))
+        If Len(markerText) > 0 Then
+            If Left$(markerText, Len(PS_HOLIDAY_MARKER)) = PS_HOLIDAY_MARKER Then
+                yearText = Mid$(markerText, Len(PS_HOLIDAY_MARKER) + 1)
+                If TryParseFourDigitYear(yearText, parsedYear) Then
+                    If Not mConfirmedHolidayYears.Exists(CStr(parsedYear)) Then mConfirmedHolidayYears.Add CStr(parsedYear), True
+                End If
+            ElseIf TryReadDate(ws.Cells(rowNo, holidayCol).Value2, uses1904, d) Then
+                key = DateKey(d)
+                If Not mHolidayDates.Exists(key) Then mHolidayDates.Add key, True
+            End If
+        End If
+    Next rowNo
+    mCalendarCacheValid = True
+    LoadCalendarCache = True
+End Function
+
+Private Function IsClosedLabel(ByVal value As String) As Boolean
+    IsClosedLabel = (StrComp(value, "休み", vbBinaryCompare) = 0 Or StrComp(value, "休日", vbBinaryCompare) = 0 Or StrComp(value, "閉庁", vbBinaryCompare) = 0)
+End Function
+
+Private Function IsOpenLabel(ByVal value As String) As Boolean
+    IsOpenLabel = (StrComp(value, "営業日", vbBinaryCompare) = 0 Or StrComp(value, "開庁", vbBinaryCompare) = 0)
+End Function
+
+Private Function TryParseFiscalYear(ByVal raw As String, ByRef gregorianYear As Long) As Boolean
+    Dim s As String, prefix As String, yearText As String
+    s = NormalizeSimpleText(raw)
+    s = Replace(s, "年度", vbNullString)
+    s = Replace(s, "年", vbNullString)
+    If IsNumeric(s) Then
+        gregorianYear = CLng(s)
+        TryParseFiscalYear = (gregorianYear >= 1900 And gregorianYear <= 9999)
+        Exit Function
+    End If
+    s = Replace(s, "令和", "R")
+    s = Replace(s, "平成", "H")
+    s = Replace(s, "昭和", "S")
+    If Len(s) < 2 Then Exit Function
+    prefix = UCase$(Left$(s, 1))
+    yearText = Mid$(s, 2)
+    If Not IsNumeric(yearText) Then Exit Function
+    If CLng(yearText) < 1 Then Exit Function
+    Select Case prefix
+        Case "R": gregorianYear = 2018 + CLng(yearText)
+        Case "H": gregorianYear = 1988 + CLng(yearText)
+        Case "S": gregorianYear = 1925 + CLng(yearText)
+        Case Else: Exit Function
+    End Select
+    TryParseFiscalYear = (gregorianYear >= 1900 And gregorianYear <= 9999)
+End Function
+
+Private Function TryParseFourDigitYear(ByVal raw As String, ByRef resultYear As Long) As Boolean
+    Dim s As String
+    s = Trim$(raw)
+    If Len(s) <> 4 Or Not IsNumeric(s) Then Exit Function
+    resultYear = CLng(s)
+    TryParseFourDigitYear = (resultYear >= 1900 And resultYear <= 9999)
+End Function
+
+Private Function TryReadDate(ByVal value As Variant, ByVal uses1904 As Boolean, ByRef resultDate As Date) As Boolean
+    Dim serial As Double
+    Dim baseDate As Date
+    Dim s As String
+
+    On Error GoTo Failed
+    If IsError(value) Or IsEmpty(value) Then Exit Function
+    If VarType(value) = vbDate Then
+        resultDate = DateValue(CDate(value))
+        TryReadDate = True
+        Exit Function
+    End If
+    If VarType(value) <> vbString And IsNumeric(value) Then
+        serial = CDbl(value)
+        If serial < 0 Or serial > 2958465# Then Exit Function
+        If uses1904 Then
+            baseDate = DateSerial(1904, 1, 1)
+            resultDate = DateAdd("d", Fix(serial), baseDate)
+        Else
+            baseDate = DateSerial(1899, 12, 30)
+            resultDate = DateAdd("d", Fix(serial), baseDate)
+        End If
+        TryReadDate = (Year(resultDate) >= 1900)
+        Exit Function
+    End If
+    s = Trim$(CStr(value))
+    If Len(s) = 0 Then Exit Function
+    If TryParseDateText(s, resultDate) Then
+        TryReadDate = True
+        Exit Function
+    End If
+Failed:
+    TryReadDate = False
+End Function
+
+Private Function TryParseDateText(ByVal raw As String, ByRef resultDate As Date) As Boolean
+    Dim s As String, eraPrefix As String
+    Dim parts As Variant, yearNo As Long, monthNo As Long, dayNo As Long, eraYearNo As Long
+
+    On Error GoTo Failed
+    s = Trim$(raw)
+    If Len(s) = 0 Then Exit Function
+    s = Replace(s, ChrW(&H3000), " ")
+    s = Replace(s, "／", "/")
+    s = Replace(s, "．", ".")
+    s = Replace(s, "－", "-")
+    s = Replace(s, "令和", "R")
+    s = Replace(s, "平成", "H")
+    s = Replace(s, "昭和", "S")
+    eraPrefix = UCase$(Left$(s, 1))
+    If eraPrefix = "R" Or eraPrefix = "H" Or eraPrefix = "S" Then
+        s = Mid$(s, 2)
+        s = Replace(s, "年度", vbNullString)
+        s = Replace(s, "年", "/")
+        s = Replace(s, "月", "/")
+        s = Replace(s, "日", vbNullString)
+        s = Replace(s, ".", "/")
+        s = Replace(s, "-", "/")
+        parts = Split(s, "/")
+        If UBound(parts) < 2 Then Exit Function
+        eraYearNo = CLng(Val(parts(0)))
+        If eraYearNo < 1 Then Exit Function
+        Select Case eraPrefix
+            Case "R": yearNo = 2018 + eraYearNo
+            Case "H": yearNo = 1988 + eraYearNo
+            Case "S": yearNo = 1925 + eraYearNo
+        End Select
+        monthNo = CLng(Val(parts(1)))
+        dayNo = CLng(Val(parts(2)))
+        TryParseDateText = TryBuildDate(yearNo, monthNo, dayNo, resultDate)
+        Exit Function
+    End If
+    If IsDate(s) Then
+        resultDate = DateValue(CDate(s))
+        TryParseDateText = (Year(resultDate) >= 1900)
+        Exit Function
+    End If
+    s = Replace(s, ".", "/")
+    s = Replace(s, "-", "/")
+    s = Replace(s, "年", "/")
+    s = Replace(s, "月", "/")
+    s = Replace(s, "日", vbNullString)
+    parts = Split(s, "/")
+    If UBound(parts) < 2 Then Exit Function
+    yearNo = CLng(Val(parts(0)))
+    monthNo = CLng(Val(parts(1)))
+    dayNo = CLng(Val(parts(2)))
+    TryParseDateText = TryBuildDate(yearNo, monthNo, dayNo, resultDate)
+    Exit Function
+Failed:
+    TryParseDateText = False
+End Function
+
+Private Function TryBuildDate(ByVal yearNo As Long, ByVal monthNo As Long, ByVal dayNo As Long, ByRef resultDate As Date) As Boolean
+    On Error GoTo Failed
+    If yearNo < 1900 Or yearNo > 9999 Then Exit Function
+    If monthNo < 1 Or monthNo > 12 Or dayNo < 1 Or dayNo > 31 Then Exit Function
+    resultDate = DateSerial(yearNo, monthNo, dayNo)
+    TryBuildDate = (Year(resultDate) = yearNo And Month(resultDate) = monthNo And Day(resultDate) = dayNo)
+    Exit Function
+Failed:
+    TryBuildDate = False
+End Function
+
+Private Function WorkbookUses1904(ByVal wb As Workbook) As Boolean
+    On Error Resume Next
+    WorkbookUses1904 = wb.Date1904
+    On Error GoTo 0
+End Function
+
+Private Function CallerUses1904DateSystem() As Boolean
+    Dim callerRange As Range
+    On Error Resume Next
+    Set callerRange = Application.Caller
+    If Not callerRange Is Nothing Then CallerUses1904DateSystem = WorkbookUses1904(callerRange.Worksheet.Parent)
+    On Error GoTo 0
+End Function
+
+Private Function DateKey(ByVal value As Date) As String
+    DateKey = Format$(DateValue(value), "yyyymmdd")
+End Function
+
+Private Function IsBlankValue(ByVal value As Variant) As Boolean
+    If IsError(value) Or IsEmpty(value) Then
+        IsBlankValue = True
+    Else
+        IsBlankValue = (Len(Trim$(CStr(value))) = 0)
+    End If
+End Function
+
+Private Function SafeText(ByVal value As Variant) As String
+    If IsError(value) Or IsEmpty(value) Then Exit Function
+    SafeText = CStr(value)
+End Function
+
+Private Sub AppendDiagnostic(ByVal message As String)
+    If Len(message) = 0 Then Exit Sub
+    If Len(mLastDiagnostic) = 0 Then
+        mLastDiagnostic = message
+    ElseIf InStr(1, mLastDiagnostic, message, vbBinaryCompare) = 0 Then
+        mLastDiagnostic = mLastDiagnostic & vbCrLf & message
+    End If
+    Debug.Print message
+End Sub

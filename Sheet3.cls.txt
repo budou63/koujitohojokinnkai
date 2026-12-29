@@ -30,6 +30,9 @@ Private Sub Worksheet_Change(ByVal Target As Range)
     eventsBefore = Application.EnableEvents ' ★FIX: 復元用に現在値を保持
     On Error GoTo ErrorHandler
     previousParcelValueCaptured = False
+    If Not Intersect(Target, Me.Rows(3)) Is Nothing Then
+        PaymentSchedule_InvalidateHeaderCache
+    End If
     If Target.Cells.CountLarge = 1 Then
         If mPreviousSelectionCaptured And Target.Address(False, False) = mPreviousSelectionAddress Then
             previousParcelValue = mPreviousSelectionValue
@@ -430,6 +433,9 @@ End If
 
     ' === 口座名義・口座名義2列が変更されたとき：自動正規化 ===
     Call HandleAccountNormalize(Me, Target)
+
+    ' 既存の編集処理をすべて維持した後で支払日程を更新する。
+    PaymentSchedule_HandleTableChange Me, Target
 
 CleanExit:
     Application.EnableEvents = eventsBefore ' ★FIX: 退避した元の状態に復元
