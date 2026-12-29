@@ -90,6 +90,40 @@ def special_status(day: date, invoice: date, method: str, schedules: dict[str, t
     return "ordinary"
 
 
+def lookup_special_schedule(rows: list[dict[str, object]], fiscal_year: int, method: str, kind: str):
+    matches = [
+        row for row in rows
+        if row.get("year") == fiscal_year and row.get("method") == method and row.get("kind") == kind
+    ]
+    if len(matches) != 1:
+        return None
+    send_date, payment_date = matches[0].get("send"), matches[0].get("pay")
+    if not isinstance(send_date, date) or not isinstance(payment_date, date):
+        return None
+    return send_date, payment_date
+
+
+def special_rows_status(day: date, invoice: date, method: str, rows: list[dict[str, object]]):
+    fiscal_year = day.year - 1 if day.month <= 3 else day.year
+    if not date(fiscal_year, 12, 15) <= day <= date(fiscal_year + 1, 1, 17):
+        return "ordinary"
+    year_end = lookup_special_schedule(rows, fiscal_year, method, "年末最終")
+    year_start = lookup_special_schedule(rows, fiscal_year, method, "年始初回")
+    if year_end is None or year_start is None:
+        return "unknown"
+    year_end_send, year_end_pay = year_end
+    year_start_send, year_start_pay = year_start
+    if year_start_pay <= year_end_pay:
+        return "unknown"
+    if day == year_end_pay:
+        return "valid" if invoice <= year_end_send else "invalid"
+    if day == year_start_pay:
+        return "valid" if invoice <= year_start_send else "invalid"
+    if year_end_pay < day < year_start_pay:
+        return "invalid"
+    return "ordinary"
+
+
 def procedure(name: str) -> str:
     match = re.search(
         rf"(?ims)^(?:Public|Private|Friend)?\s*(?:Sub|Function)\s+{re.escape(name)}\b.*?^End\s+(?:Sub|Function)\s*$",
@@ -226,7 +260,7 @@ class PaymentScheduleContractTests(unittest.TestCase):
         self.assertGreater(date(2026, 12, 12), cutoff)
         self.assertIn("If invoiceDate > cutoffDate Then", procedure("PaymentSchedule_StatusForPaymentCell"))
 
-    # 30–32: year-end rules, manual overrides, events, protection, formatting.
+    # 30–36: year-end rules, marker handling, events, protection, formatting.
     def test_30_special_year_end_and_year_start_and_gap(self):
         schedule = {"口座振替": (date(2026, 12, 14), date(2026, 12, 24), date(2026, 12, 22), date(2027, 1, 7))}
         self.assertEqual(special_status(date(2026, 12, 24), date(2026, 12, 10), "口座振替", schedule), "valid")
@@ -295,6 +329,88 @@ class PaymentScheduleContractTests(unittest.TestCase):
         self.assertIn("target.FormatConditions.Add", add_rule)
         self.assertIn("fc.StopIfTrue = False", add_rule)
         self.assertNotIn("FormatConditions.Delete", MODULE)
+
+    # 37–42: special-schedule rows, conservative holds, and unchanged boundaries.
+    # All dates in these cases are hypothetical test values, not actual notice data.
+    def test_37_special_rows_are_keyed_by_year_method_and_kind_and_compare_receipt_to_deadline(self):
+        rows = []
+        for method in ("口座振替", "納付書払い"):
+            rows.extend([
+                {"year": 2026, "method": method, "kind": "年末最終", "send": date(2026, 12, 14), "pay": date(2026, 12, 24)},
+                {"year": 2026, "method": method, "kind": "年始初回", "send": date(2026, 12, 22), "pay": date(2027, 1, 7)},
+            ])
+        self.assertEqual(special_rows_status(date(2026, 12, 24), date(2026, 12, 14), "口座振替", rows), "valid")
+        self.assertEqual(special_rows_status(date(2026, 12, 24), date(2026, 12, 15), "口座振替", rows), "invalid")
+        self.assertEqual(special_rows_status(date(2027, 1, 7), date(2026, 12, 22), "納付書払い", rows), "valid")
+        self.assertEqual(special_rows_status(date(2027, 1, 7), date(2026, 12, 23), "納付書払い", rows), "invalid")
+        body = procedure("EvaluateSpecialSchedule")
+        self.assertIn('FindSpecialSchedule(ws, fiscalYear, methodText, "年末最終"', body)
+        self.assertIn('FindSpecialSchedule(ws, fiscalYear, methodText, "年始初回"', body)
+        self.assertIn("If invoiceDate <= endSend Then", body)
+        self.assertIn("If invoiceDate <= startSend Then", body)
+
+    def test_38_missing_partial_or_invalid_schedule_rows_hold(self):
+        end_row = {"year": 2026, "method": "口座振替", "kind": "年末最終", "send": date(2026, 12, 14), "pay": date(2026, 12, 24)}
+        start_row = {"year": 2026, "method": "口座振替", "kind": "年始初回", "send": date(2026, 12, 22), "pay": date(2027, 1, 7)}
+        day, invoice = date(2026, 12, 24), date(2026, 12, 10)
+        self.assertEqual(special_rows_status(day, invoice, "口座振替", [end_row]), "unknown")
+        self.assertEqual(special_rows_status(day, invoice, "口座振替", [end_row, {**start_row, "send": None}]), "unknown")
+        self.assertEqual(special_rows_status(day, invoice, "口座振替", [end_row, {**start_row, "pay": "not a date"}]), "unknown")
+        body = procedure("FindSpecialSchedule")
+        self.assertIn("If matchCount = 0 Then", body)
+        self.assertIn("If Not rowDatesValid Then", body)
+        self.assertIn("空欄/不正", body)
+
+    def test_39_duplicate_matching_rows_hold_even_when_one_has_invalid_dates(self):
+        end_row = {"year": 2026, "method": "口座振替", "kind": "年末最終", "send": date(2026, 12, 14), "pay": date(2026, 12, 24)}
+        start_row = {"year": 2026, "method": "口座振替", "kind": "年始初回", "send": date(2026, 12, 22), "pay": date(2027, 1, 7)}
+        duplicate_bad = {**end_row, "send": "bad date"}
+        day, invoice = date(2026, 12, 24), date(2026, 12, 10)
+        self.assertEqual(special_rows_status(day, invoice, "口座振替", [end_row, duplicate_bad, start_row]), "unknown")
+        self.assertEqual(special_rows_status(day, invoice, "口座振替", [end_row, end_row.copy(), start_row]), "unknown")
+        body = procedure("FindSpecialSchedule")
+        self.assertLess(body.index("matchCount = matchCount + 1"), body.index("TryReadDate"))
+        self.assertIn("If matchCount > 1 Then", body)
+
+    def test_40_schedule_rows_are_separate_for_each_payment_method(self):
+        rows = [
+            {"year": 2026, "method": "口座振替", "kind": "年末最終", "send": date(2026, 12, 14), "pay": date(2026, 12, 24)},
+            {"year": 2026, "method": "口座振替", "kind": "年始初回", "send": date(2026, 12, 22), "pay": date(2027, 1, 7)},
+        ]
+        self.assertEqual(special_rows_status(date(2026, 12, 24), date(2026, 12, 10), "納付書払い", rows), "unknown")
+        self.assertIn("rowMethod, methodText", procedure("FindSpecialSchedule"))
+        self.assertIn('Private Const PS_METHOD_TRANSFER As String = "口座振替"', MODULE)
+        self.assertIn('Private Const PS_METHOD_BILL As String = "納付書払い"', MODULE)
+
+    def test_41_unlisted_dates_and_reversed_special_dates_follow_current_policy(self):
+        rows = [
+            {"year": 2026, "method": "口座振替", "kind": "年末最終", "send": date(2026, 12, 14), "pay": date(2026, 12, 24)},
+            {"year": 2026, "method": "口座振替", "kind": "年始初回", "send": date(2026, 12, 22), "pay": date(2027, 1, 7)},
+        ]
+        self.assertEqual(special_rows_status(date(2026, 12, 28), date(2026, 12, 10), "口座振替", rows), "invalid")
+        self.assertEqual(special_rows_status(date(2026, 12, 16), date(2026, 12, 10), "口座振替", rows), "ordinary")
+        self.assertEqual(special_rows_status(date(2027, 1, 12), date(2026, 12, 10), "口座振替", rows), "ordinary")
+        self.assertEqual(special_rows_status(date(2027, 1, 18), date(2026, 12, 10), "口座振替", rows), "ordinary")
+        reversed_rows = [rows[0], {**rows[1], "pay": date(2026, 12, 23)}]
+        self.assertEqual(special_rows_status(date(2026, 12, 24), date(2026, 12, 10), "口座振替", reversed_rows), "unknown")
+
+    def test_42_special_schedule_does_not_bypass_due_or_calendar_closure_and_skips_regular_cutoff(self):
+        status = procedure("PaymentSchedule_StatusForPaymentCell")
+        due_check = status.index("If paymentDate < invoiceDate Or paymentDate > dueDate Or dueDate < invoiceDate Then")
+        special_check = status.index("specialResult = EvaluateSpecialSchedule")
+        calendar_check = status.index("dayState = CalendarDayState(wsCalendar, paymentDate)")
+        closed_check = status.index("If dayState = PS_DAY_CLOSED Then")
+        special_allow = status.index("If specialResult = PS_SPECIAL_ALLOWED Then")
+        transfer_check = status.index("TryExpectedTransferDate(wsCalendar, paymentDate, expectedDate)")
+        cutoff_check = status.index("TryBusinessDaysBefore(wsCalendar, paymentDate, 8")
+        self.assertLess(due_check, special_check)
+        self.assertLess(special_check, calendar_check)
+        self.assertLess(calendar_check, closed_check)
+        self.assertLess(closed_check, special_allow)
+        self.assertLess(special_allow, transfer_check)
+        self.assertLess(special_allow, cutoff_check)
+        self.assertIn("PS_STATUS_INVALID As Long = 1", MODULE)
+        self.assertIn("PS_STATUS_UNKNOWN As Long = 2", MODULE)
 
 
 if __name__ == "__main__":

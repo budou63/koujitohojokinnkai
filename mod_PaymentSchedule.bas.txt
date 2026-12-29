@@ -816,6 +816,7 @@ Private Function FindSpecialSchedule(ByVal ws As Worksheet, ByVal fiscalYear As 
     Dim rowMethod As String, rowKind As String
     Dim uses1904 As Boolean, rowSend As Date, rowPay As Date
     Dim matchCount As Long
+    Dim rowDatesValid As Boolean
 
     found = False
     If Not GetCalendarHeaders(ws, headers) Then Exit Function
@@ -830,20 +831,32 @@ Private Function FindSpecialSchedule(ByVal ws As Worksheet, ByVal fiscalYear As 
                 rowMethod = NormalizeSimpleText(SafeText(ws.Cells(rowNo, methodCol).Value2))
                 rowKind = NormalizeScheduleKind(SafeText(ws.Cells(rowNo, kindCol).Value2))
                 If StrComp(rowMethod, methodText, vbBinaryCompare) = 0 And StrComp(rowKind, scheduleKind, vbBinaryCompare) = 0 Then
-                    If TryReadDate(ws.Cells(rowNo, sendCol).Value2, uses1904, rowSend) And TryReadDate(ws.Cells(rowNo, payCol).Value2, uses1904, rowPay) Then
-                        matchCount = matchCount + 1
-                        sendDate = rowSend
-                        paymentDate = rowPay
+                    matchCount = matchCount + 1
+                    If matchCount = 1 Then
+                        rowDatesValid = TryReadDate(ws.Cells(rowNo, sendCol).Value2, uses1904, rowSend)
+                        If rowDatesValid Then rowDatesValid = TryReadDate(ws.Cells(rowNo, payCol).Value2, uses1904, rowPay)
+                        If rowDatesValid Then
+                            sendDate = rowSend
+                            paymentDate = rowPay
+                        End If
                     End If
                 End If
             End If
         End If
     Next rowNo
+    If matchCount = 0 Then
+        AppendDiagnostic "年末年始の日程行がありません: " & CStr(fiscalYear) & " / " & methodText & " / " & scheduleKind
+        Exit Function
+    End If
     If matchCount > 1 Then
         AppendDiagnostic "年末年始の日程行が重複しています: " & CStr(fiscalYear) & " / " & methodText & " / " & scheduleKind
         Exit Function
     End If
-    found = (matchCount = 1)
+    If Not rowDatesValid Then
+        AppendDiagnostic "年末年始の日程の会計課送付期限または支払日が空欄/不正です: " & CStr(fiscalYear) & " / " & methodText & " / " & scheduleKind
+        Exit Function
+    End If
+    found = True
     FindSpecialSchedule = True
 End Function
 
