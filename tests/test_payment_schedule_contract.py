@@ -25,6 +25,15 @@ def reference_due_date(receipt: date | None, detail: str, carry: str = "") -> da
     return receipt + timedelta(days=days)
 
 
+def is_unentered_payment_date(value: object) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    normalized = value.replace("\r", "").replace("\n", "").replace("\u3000", " ").replace("\t", " ").strip()
+    return normalized == "" or normalized == "ー"
+
+
 def day_state(day: date, holidays: set[date], closures: set[date], confirmed_years: set[int]):
     if day.weekday() >= 5 or (day.month == 12 and day.day >= 29) or (day.month == 1 and day.day <= 3):
         return CLOSED
@@ -244,6 +253,48 @@ class PaymentScheduleContractTests(unittest.TestCase):
         self.assertIn("PaymentSchedule_InvalidateCalendarCache", WORKBOOK)
         self.assertIn("PaymentSchedule_HandleTableChange Me, Target", SHEET)
         self.assertIn("For Each cell In changedRange.Cells", handler)
+
+    def test_33_actual_payment_marker_and_surrounding_whitespace_are_unentered(self):
+        for value in (None, "", "   ", "\u3000", "\t", "\r\n", " ー ", "\u3000ー\u3000", "\tー\t"):
+            with self.subTest(value=value):
+                self.assertTrue(is_unentered_payment_date(value))
+        helper = procedure("IsUnenteredPaymentDate")
+        status = procedure("PaymentSchedule_StatusForPaymentCell")
+        self.assertIn("NormalizeSimpleText(SafeText(value))", helper)
+        self.assertIn('Replace(normalized, vbTab, " ")', helper)
+        self.assertIn('StrComp(normalized, "ー", vbBinaryCompare)', helper)
+        self.assertLess(status.index("If IsUnenteredPaymentDate(paymentCell.Value2) Then"), status.index("TryReadDate(paymentCell.Value2"))
+        self.assertNotRegex(helper, r"\.(?:Value|Formula)\s*=")
+
+    def test_34_only_the_confirmed_marker_is_unentered_not_lookalikes(self):
+        for value in ("-", "－", "‐", "―", "—", "−", "ｰ", "not a date", "ー文字"):
+            with self.subTest(value=value):
+                self.assertFalse(is_unentered_payment_date(value))
+
+    def test_35_all_three_payment_groups_share_the_guard_and_keep_date_checks(self):
+        columns = procedure("ResolvePaymentColumns")
+        for label in ("日", "日2", "日3"):
+            self.assertIn(f'"{label}"', columns)
+        self.assertIn("paymentCols(groupNo, 4) = col", procedure("PaymentGroupForColumn"))
+        status = procedure("PaymentSchedule_StatusForPaymentCell")
+        self.assertIn("PaymentGroupForColumn(paymentCols, paymentCell.Column)", status)
+        self.assertIn("If paymentDate < invoiceDate Or paymentDate > dueDate Or dueDate < invoiceDate Then", status)
+        self.assertIn("If dayState = PS_DAY_CLOSED Then", status)
+        self.assertIn("TryExpectedTransferDate(wsCalendar, paymentDate, expectedDate)", status)
+        self.assertIn("TryBusinessDaysBefore(wsCalendar, paymentDate, 8", status)
+        self.assertIn("Application.Volatile True", status)
+
+    def test_36_warning_rules_keep_existing_scope_and_add_only(self):
+        ensure = procedure("PaymentSchedule_EnsureWarningRules")
+        self.assertIn("For groupNo = 1 To 3", ensure)
+        self.assertIn("Set target = ws.Range(ws.Cells(PS_FIRST_DATA_ROW, col), ws.Cells(lastRow, col))", ensure)
+        self.assertIn("CStr(PS_STATUS_INVALID)", ensure)
+        self.assertIn("CStr(PS_STATUS_UNKNOWN)", ensure)
+        add_rule = procedure("AddStatusRule")
+        self.assertIn("existing.Formula1", add_rule)
+        self.assertIn("target.FormatConditions.Add", add_rule)
+        self.assertIn("fc.StopIfTrue = False", add_rule)
+        self.assertNotIn("FormatConditions.Delete", MODULE)
 
 
 if __name__ == "__main__":

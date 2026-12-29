@@ -400,7 +400,7 @@ Public Function PaymentSchedule_StatusForPaymentCell(ByVal paymentCell As Range)
         PaymentSchedule_StatusForPaymentCell = PS_STATUS_VALID
         Exit Function
     End If
-    If IsBlankValue(paymentCell.Value2) Then
+    If IsUnenteredPaymentDate(paymentCell.Value2) Then
         PaymentSchedule_StatusForPaymentCell = PS_STATUS_VALID
         Exit Function
     End If
@@ -592,6 +592,18 @@ Private Function NormalizeSimpleText(ByVal raw As String) As String
     s = Replace(s, vbLf, vbNullString)
     s = Replace(s, ChrW(&H3000), " ")
     NormalizeSimpleText = Trim$(s)
+End Function
+
+Private Function IsUnenteredPaymentDate(ByVal value As Variant) As Boolean
+    Dim normalized As String
+    If IsBlankValue(value) Then
+        IsUnenteredPaymentDate = True
+        Exit Function
+    End If
+    normalized = NormalizeSimpleText(SafeText(value))
+    normalized = Replace(normalized, vbTab, " ")
+    normalized = Trim$(normalized)
+    IsUnenteredPaymentDate = (Len(normalized) = 0 Or StrComp(normalized, "ー", vbBinaryCompare) = 0)
 End Function
 
 Private Sub EnsureSpecialScheduleHeaders(ByVal ws As Worksheet)
